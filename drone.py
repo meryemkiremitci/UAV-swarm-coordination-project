@@ -1,15 +1,24 @@
 # drone.py
 # Tek bir drone'un durumunu (konum, hız, hedef...) ve davranışını tutan sınıf.
 #
-# Neden sınıf?
-# Adım 1'de konum, hız, hedef ayrı ayrı değişkenlerdi. 5 drone olunca
-# konum1, konum2, ... diye 15 değişken olurdu. Bunun yerine "bir drone neye
-# sahiptir ve ne yapar" sorusunu tek bir kalıpta (sınıf) tanımlıyoruz,
-# sonra bu kalıptan istediğimiz kadar drone (nesne) üretiyoruz.
+# ÖNEMLİ KURAL (dağıtık mimari):
+# Bu sınıfın içindeki kod, SADECE gerçek bir drone'un bilebileceği şeyleri kullanır:
+#   - kendi durumu (konum, hız, hedef)
+#   - kendi sensörüyle algıladığı komşular (simülatör "komsular" listesiyle verir)
+# Tüm drone listesine (dronelar) buradan ASLA erişmeyiz; o "tanrı görüşü" olur.
 
 import numpy as np
 
 import config as cfg
+
+
+def hizi_sinirla(hiz, maksimum):
+    """Hız vektörünün yönünü koruyup büyüklüğünü 'maksimum' ile sınırlar.
+    Örnek: (300, 400) -> büyüklüğü 500. Maksimum 120 ise -> (72, 96), büyüklüğü 120."""
+    buyukluk = np.linalg.norm(hiz)
+    if buyukluk > maksimum:
+        return hiz / buyukluk * maksimum
+    return hiz
 
 
 class Drone:
@@ -19,12 +28,12 @@ class Drone:
         self.renk = cfg.DRONE_RENKLERI[drone_id % len(cfg.DRONE_RENKLERI)]
 
         # --- Durum ---
-        # np.array(..., dtype=float) ile her drone kendi BAĞIMSIZ dizisini alır.
-        # (Dışarıdan gelen diziyi doğrudan saklasaydık, onu başka yerde
-        #  değiştirmek bu drone'un konumunu da değiştirebilirdi.)
         self.konum = np.array(konum, dtype=float)
         self.hiz = np.zeros(2)
         self.hedef = self.konum.copy()     # başta hedef = kendi konumu, yani duruyor
+
+        # Son karar anında algıladığı komşular (sadece çizim/hata ayıklama için saklıyoruz)
+        self.son_komsular = []
 
     # ------------------------------------------------------------------
     def hedef_ata(self, yeni_hedef):
@@ -37,9 +46,9 @@ class Drone:
         return self.hedefe_mesafe() <= cfg.VARIS_ESIGI
 
     # ------------------------------------------------------------------
-    def hizi_hesapla(self):
-        """Bu adımda hangi hızla (yön + büyüklük) hareket edileceğini döndürür.
-        Adım 1'deki fonksiyonun aynısı; sadece konum/hedef artık self'ten geliyor."""
+    def hedef_hizi_hesapla(self):
+        """Sadece hedefe gitmek isteseydik hangi hızla giderdik? ("çekim")
+        Adım 1-2'deki hizi_hesapla fonksiyonunun aynısı, adı daha açıklayıcı oldu."""
         yon = self.hedef - self.konum        # konumdan hedefe giden vektör
         mesafe = np.linalg.norm(yon)         # hedefe kalan mesafe
 
@@ -80,7 +89,60 @@ class Drone:
         return birim_yon * cfg.MAX_HIZ
 
     # ------------------------------------------------------------------
-    def guncelle(self, dt):
-        """Bir zaman adımı ilerlet: önce karar ver (hız), sonra hareket et (konum)."""
-        self.hiz = self.hizi_hesapla()
-        self.konum = self.konum + self.hiz * dt    # yol = hız × zaman (Euler)
+    def itme_hizi_hesapla(self, komsular):
+        """Yakındaki komşulardan uzaklaşmak için gereken hız ("itme").
+        komsular: [(komsu_id, komsu_konum), ...]  -- simülatörün verdiği algılama listesi.
+
+        Yapay potansiyel alan fikri: her komşu bizi kendinden UZAĞA iter.
+        - Komşu ITME_MENZILI'nden uzaktaysa: itme yok (0).
+        - Yaklaştıkça itme doğrusal olarak artar.
+        - Komşu dibimizdeyken (mesafe -> 0): itme = ITME_KAZANCI * MAX_HIZ.
+        Birden fazla komşu varsa itmeler vektörel olarak TOPLANIR."""
+        toplam_itme = np.zeros(2)
+
+        for komsu_id, komsu_konum in komsular:
+            fark = self.konum - komsu_konum          # komşudan BİZE doğru vektör (kaçış yönü)
+            mesafe = np.linalg.norm(fark)
+
+            if mesafe >= cfg.ITME_MENZILI:
+                continue                             # bu komşu itmeyecek kadar uzak
+
+            # --- Sıfıra bölme koruması ---
+            # İki drone TAM AYNI noktadaysa fark = (0,0), yönü tanımsız (0/0 -> nan).
+            # Bu, Adım 2'de hepsini aynı noktaya tıklayınca oluşan durum.
+            # Çözüm: id'lere göre belirli (deterministik) bir kaçış yönü seç.
+            # İki drone'un id'leri farklı olduğu için farklı yönlere kaçarlar.
+            if mesafe < 1e-9:
+                aci = (self.id - komsu_id) * 2.399   # ~137.5 derece; yönler iyi dağılsın diye
+                birim_kacis = np.array([np.cos(aci), np.sin(aci)])
+            else:
+                birim_kacis = fark / mesafe
+
+            # Şiddet: menzil sınırında 0, dibinde 1
+            # Örnek: ITME_MENZILI = 60, mesafe = 45 -> (60-45)/60 = 0.25
+            #                           mesafe = 15 -> (60-15)/60 = 0.75
+            siddet = (cfg.ITME_MENZILI - mesafe) / cfg.ITME_MENZILI
+
+            toplam_itme += birim_kacis * siddet * cfg.ITME_KAZANCI * cfg.MAX_HIZ
+
+        return toplam_itme
+
+    # ------------------------------------------------------------------
+    # İKİ AŞAMALI GÜNCELLEME
+    # 1. aşama (karar_ver): Bütün drone'lar AYNI ANIN fotoğrafına bakarak hızını seçer.
+    #                       Bu sırada kimse hareket etmez.
+    # 2. aşama (hareket_et): Herkes seçtiği hızla hareket eder.
+    # Böylece drone'ların hangi sırayla işlendiği sonucu değiştirmez.
+    # ------------------------------------------------------------------
+    def karar_ver(self, komsular):
+        self.son_komsular = komsular
+
+        cekim = self.hedef_hizi_hesapla()            # hedefe gitme isteği
+        itme = self.itme_hizi_hesapla(komsular)      # komşulardan kaçma isteği
+
+        # İki isteği topla. Toplam MAX_HIZ'ı aşabilir (ör. 120 + 100), bu yüzden sınırla:
+        # Gerçek bir drone ne kadar "istese" de motorunun izin verdiğinden hızlı gidemez.
+        self.hiz = hizi_sinirla(cekim + itme, cfg.MAX_HIZ)
+
+    def hareket_et(self, dt):
+        self.konum = self.konum + self.hiz * dt      # yol = hız × zaman (Euler)
